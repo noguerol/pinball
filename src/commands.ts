@@ -1,4 +1,4 @@
-import { SettingsList } from "@earendil-works/pi-tui";
+import { SelectList, SettingsList } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 interface SelectItem<T> { value: T; label: string; description?: string }
@@ -39,10 +39,7 @@ function formatDuration(ms: number) {
 // /settings menu. Items with `values` cycle on Enter; items with `submenu` open
 // a nested menu on Enter (which may `navigateTo` an id after closing).
 
-let currentTheme: any = null;
-
 function settingsTheme(theme: any) {
-  currentTheme = theme;
   return {
     label: (t: string, selected: boolean) => theme.fg(selected ? "accent" : "text", t),
     value: (t: string, selected: boolean) => theme.fg(selected ? "success" : "muted", t),
@@ -91,111 +88,11 @@ async function dispatchConfigAction(pi: ExtensionAPI, ctx: ExtensionContext, rt:
   }
 }
 
-// The bounce-list manager, rendered as its own native settings menu.
-function buildListSubmenu(
-  pi: ExtensionAPI,
-  ctx: ExtensionContext,
-  rt: PinballRuntime,
-  done: (selectedValue?: string, options?: { navigateTo?: string }) => void,
-): SettingsList {
-  const config = rt.getConfig();
-  const state = rt.state;
-  const buildItems = () => {
-    const items = config.models.map((m, i) => {
-      const key = modelKey(m);
-      const failureTime = state.failures.get(key);
-      const inCooldown = failureTime && Date.now() - failureTime < config.cooldownMs;
-      const status = inCooldown ? "⏳" : "";
-      return {
-        id: `${i}|${key}`,
-        label: `${i + 1}. ${key}${status}`,
-        currentValue: m.name || "",
-        description: [m.name, m.reasoning ? "reasoning" : ""].filter(Boolean).join(" · "),
-        submenu: (_cur, d) => buildActionSubmenu(pi, ctx, rt, i, config.models.length, item => d(item), key),
-      };
-    });
-    items.push({
-      id: "-1",
-      label: "⬅️ Back",
-      currentValue: "",
-      description: "Return to the config menu",
-      submenu: (_cur, d) => d({ id: "-1" }),
-    });
-    return items;
-  };
-  return new SettingsList(
-    buildItems(),
-    Math.min(config.models.length + 1, 8),
-    settingsTheme(currentTheme),
-    () => {},
-    () => done(undefined),
-  );
-}
-
-// Per-model action submenu: move up/down/top/bottom, replace, remove.
-function buildActionSubmenu(
-  pi: ExtensionAPI,
-  ctx: ExtensionContext,
-  rt: PinballRuntime,
-  idx: number,
-  count: number,
-  done: (selected?: { id: string; label: string }) => void,
-  originalKey: string,
-): SettingsList {
-  const actions = [
-    { id: "up", label: "⬆️ Move up", description: "swap with previous" },
-    { id: "down", label: "⬇️ Move down", description: "swap with next" },
-    { id: "top", label: "⏫ Move to top", description: "first in the chain" },
-    { id: "bottom", label: "⏬ Move to bottom", description: "last in the chain" },
-    { id: "replace", label: "🔁 Replace", description: "swap for another model" },
-    { id: "remove", label: "🗑️ Remove", description: "delete from the list" },
-  ].filter((a) => {
-    if (a.id === "up") return idx > 0;
-    if (a.id === "down") return idx < count - 1;
-    if (a.id === "top") return idx > 0;
-    if (a.id === "bottom") return idx < count - 1;
-    return true;
-  });
-  return new SettingsList(
-    actions.map((a) => ({ id: a.id, label: a.label, currentValue: a.description, description: a.description })),
-    Math.min(actions.length, 8),
-    settingsTheme(currentTheme),
-    (id) => {
-      const item = rt.getConfig().models[idx];
-      runModelAction(pi, ctx, rt, idx, count, id, () => {
-        const newKey = item ? modelKey(rt.getConfig().models[idx] ?? item) : originalKey;
-        done({ id: `${idx}|${newKey}`, label: newKey });
-      });
-    },
-    () => done({ id: "", label: "" }),
-  );
-}
-
-async function runModelAction(pi: ExtensionAPI, ctx: ExtensionContext, rt: PinballRuntime, idx: number, count: number, action: string, reopen: () => void) {
-  const config = rt.getConfig();
-  switch (action) {
-    case "up": [config.models[idx - 1], config.models[idx]] = [config.models[idx], config.models[idx - 1]]; rt.saveConfig(); break;
-    case "down": [config.models[idx], config.models[idx + 1]] = [config.models[idx + 1], config.models[idx]]; rt.saveConfig(); break;
-    case "top": { const [moved] = config.models.splice(idx, 1); config.models.unshift(moved); rt.saveConfig(); break; }
-    case "bottom": { const [moved] = config.models.splice(idx, 1); config.models.push(moved); rt.saveConfig(); break; }
-    case "replace": {
-      const replacement = await pickModelFromRegistry(ctx, rt);
-      if (!replacement) return;
-      const dupAt = config.models.findIndex((cm, i) => i !== idx && cm.provider === replacement.provider && cm.id === replacement.id);
-      if (dupAt !== -1) { ctx.ui.notify(`⚠️ ${modelKey(replacement)} already at ${dupAt + 1}`, "warning"); return; }
-      const old = config.models[idx];
-      config.models[idx] = replacement;
-      rt.saveConfig();
-      ctx.ui.notify(`🔁 ${modelKey(old)} → ${modelKey(replacement)}`, "info");
-      break;
-    }
-    case "remove": {
-      const removed = config.models.splice(idx, 1)[0];
-      rt.saveConfig();
-      ctx.ui.notify(`🗑️ Removed ${modelKey(removed)}`, "info");
-      break;
-    }
-  }
+// SettingsList only fires onChange for items with `values`; a single-value item
+// is pi's own pattern for "run this action on Enter" (see the built-in settings).
+const ACTION_IDS = new Set(["list", "add", "remove", "test", "reset"]);
+function actionItem(id: string, label: string, currentValue: string, description: string) {
+  return { id, label, currentValue, description, values: [currentValue] };
 }
 
 // The main config menu: one row per setting, value on the right, hint below.
@@ -241,50 +138,29 @@ async function showConfigMenuNative(
         description: "Pop up an alert every time pinball switches models",
         values: ["off", "on"],
       },
-      {
-        id: "list",
-        label: "📋 Models",
-        currentValue: `${config.models.length} in order`,
-        description: config.models.length
+      actionItem("list", "📋 Models", `${config.models.length} in order`,
+        config.models.length
           ? `Bounce priority: ${config.models.map((m, i) => `${i + 1}. ${modelKey(m)}`).join(", ")}`
-          : "Add a model to fail over to",
-        submenu: (_cur, d) => buildListSubmenu(pi, ctx, rt, (item) => d(item?.id ?? "-1")),
-      },
-      {
-        id: "add",
-        label: "➕ Add model",
-        currentValue: "",
-        description: "Choose a provider/model from pi's registry to fail over to",
-      },
-      {
-        id: "remove",
-        label: "➖ Remove model",
-        currentValue: config.models.length ? "pick one" : "none",
-        description: config.models.length ? "Drop a model from the bounce list" : "No models to remove",
-      },
-      {
-        id: "test",
-        label: "🧪 Test all",
-        currentValue: config.models.length ? `${config.models.length} configured` : "",
-        description: "Ping each model's connectivity and API key",
-      },
-      {
-        id: "reset",
-        label: "🔃 Reset",
-        currentValue: "",
-        description: "Clear cooldowns, retry counters and the streak",
-      },
+          : "Add a model to fail over to"),
+      actionItem("add", "➕ Add model", "",
+        "Choose a provider/model from pi's registry to fail over to"),
+      actionItem("remove", "➖ Remove model", config.models.length ? "pick one" : "none",
+        config.models.length ? "Drop a model from the bounce list" : "No models to remove"),
+      actionItem("test", "🧪 Test all", config.models.length ? `${config.models.length} configured` : "",
+        "Ping each model's connectivity and API key"),
+      actionItem("reset", "🔃 Reset", "",
+        "Clear cooldowns, retry counters and the streak"),
     ];
-    const list = new SettingsList(
+    return new SettingsList(
       items,
       Math.min(items.length, 8),
       settingsTheme(theme),
-      (id, newValue) => applyConfigSetting(ctx, rt, id, newValue),
+      (id, newValue) => {
+        if (ACTION_IDS.has(id)) { done(id); return; }
+        applyConfigSetting(ctx, rt, id, newValue);
+      },
       () => done(undefined),
     );
-    list.onSelect = (id) => done(id);
-
-    return list;
   });
 }
 
@@ -294,7 +170,17 @@ async function showConfigMenu(pi: ExtensionAPI, ctx: ExtensionContext, rt: Pinba
   await dispatchConfigAction(pi, ctx, rt, id);
 }
 
-// --- Legacy (non-TUI) fallback selectors ---------------------------------------
+// --- Selectors -----------------------------------------------------------------
+
+function selectTheme(theme: any) {
+  return {
+    selectedPrefix: (t: string) => theme.fg("accent", t),
+    selectedText: (t: string) => theme.fg("accent", t),
+    description: (t: string) => theme.fg("muted", t),
+    scrollInfo: (t: string) => theme.fg("muted", t),
+    noMatch: (t: string) => theme.fg("muted", t),
+  };
+}
 
 async function showSubmenu<T>(
   ctx: ExtensionContext,
@@ -304,27 +190,26 @@ async function showSubmenu<T>(
   if (ctx.mode !== "tui" || !ctx.hasUI) return undefined;
   const ui = ctx.ui as any;
   if (typeof ui.custom !== "function") {
+    if (typeof ui.select !== "function") return undefined;
     const strings = items.map((it) => it.description ? `${it.label} — ${it.description}` : it.label);
     const picked = await ui.select(title, strings);
     if (picked === undefined) return undefined;
-    const idx = items.findIndex((it) => it.label === picked);
+    const idx = items.findIndex((it) => (it.description ? `${it.label} — ${it.description}` : it.label) === picked);
     return idx >= 0 ? items[idx].value : undefined;
   }
-  // Fallback: a minimal SettingsList-based selector (no cycling/submenus).
   return ui.custom<string>((_tui, theme, _keybindings, done) => {
-    const list = new SettingsList(
-      items.map((it) => ({ id: String(it.value), label: it.label, currentValue: it.description ?? "", description: it.description ?? "" })),
-      Math.min(items.length, 8),
-      settingsTheme(theme),
-      () => {},
-      () => done(undefined),
+    const list = new SelectList(
+      items.map((it, i) => ({ value: String(i), label: it.label, description: it.description })),
+      Math.min(Math.max(items.length, 1), 10),
+      selectTheme(theme),
     );
-    list.onSelect = (id) => done(id);
+    list.onSelect = (item) => done(item.value);
+    list.onCancel = () => done(undefined);
     return list;
   }).then((id) => {
     if (id === undefined) return undefined;
-    const idx = items.findIndex((it) => String(it.value) === id);
-    return idx >= 0 ? items[idx].value : undefined;
+    const idx = Number(id);
+    return Number.isInteger(idx) && idx >= 0 && idx < items.length ? items[idx].value : undefined;
   });
 }
 
